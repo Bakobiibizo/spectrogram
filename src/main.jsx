@@ -12,10 +12,8 @@ import {
   ZoomOut
 } from "lucide-react";
 import "./styles.css";
+import { FFT_SIZES, OVERLAPS, WINDOWS } from "./dsp.js";
 
-const FFT_SIZES = [512, 1024, 2048, 4096, 8192, 16384];
-const OVERLAPS = [50, 75, 87.5, 93.75];
-const WINDOWS = ["hann", "blackman-harris", "hamming", "flat-top"];
 const PALETTES = ["inferno", "magma", "turbo", "ice", "rx"];
 
 function clamp(value, min, max) {
@@ -34,78 +32,6 @@ function formatHz(hz) {
   return `${Math.round(hz)} Hz`;
 }
 
-function makeWindow(size, type) {
-  const values = new Float32Array(size);
-  const n1 = size - 1;
-  for (let n = 0; n < size; n++) {
-    const a = (2 * Math.PI * n) / n1;
-    if (type === "blackman-harris") {
-      values[n] =
-        0.35875 -
-        0.48829 * Math.cos(a) +
-        0.14128 * Math.cos(2 * a) -
-        0.01168 * Math.cos(3 * a);
-    } else if (type === "hamming") {
-      values[n] = 0.54 - 0.46 * Math.cos(a);
-    } else if (type === "flat-top") {
-      values[n] =
-        1 -
-        1.93 * Math.cos(a) +
-        1.29 * Math.cos(2 * a) -
-        0.388 * Math.cos(3 * a) +
-        0.0322 * Math.cos(4 * a);
-    } else {
-      values[n] = 0.5 - 0.5 * Math.cos(a);
-    }
-  }
-  return values;
-}
-
-function bitReverse(real, imag) {
-  const n = real.length;
-  let j = 0;
-  for (let i = 1; i < n - 1; i++) {
-    let bit = n >> 1;
-    while (j & bit) {
-      j ^= bit;
-      bit >>= 1;
-    }
-    j ^= bit;
-    if (i < j) {
-      const tr = real[i];
-      const ti = imag[i];
-      real[i] = real[j];
-      imag[i] = imag[j];
-      real[j] = tr;
-      imag[j] = ti;
-    }
-  }
-}
-
-function fft(real, imag) {
-  const n = real.length;
-  bitReverse(real, imag);
-  for (let size = 2; size <= n; size <<= 1) {
-    const half = size >> 1;
-    const step = (-2 * Math.PI) / size;
-    for (let start = 0; start < n; start += size) {
-      for (let k = 0; k < half; k++) {
-        const angle = step * k;
-        const wr = Math.cos(angle);
-        const wi = Math.sin(angle);
-        const even = start + k;
-        const odd = even + half;
-        const tr = wr * real[odd] - wi * imag[odd];
-        const ti = wr * imag[odd] + wi * real[odd];
-        real[odd] = real[even] - tr;
-        imag[odd] = imag[even] - ti;
-        real[even] += tr;
-        imag[even] += ti;
-      }
-    }
-  }
-}
-
 function extractChannels(audioBuffer) {
   const channelCount = Math.min(2, audioBuffer.numberOfChannels);
   const channels = [];
@@ -113,73 +39,6 @@ function extractChannels(audioBuffer) {
     channels.push(new Float32Array(audioBuffer.getChannelData(channel)));
   }
   return channels.length ? channels : [new Float32Array(audioBuffer.length)];
-}
-
-function computeSpectrogram(samples, sampleRate, options, onProgress) {
-  const fftSize = options.fftSize;
-  const hopSize = Math.max(1, Math.round(fftSize * (1 - options.overlap / 100)));
-  const frameCount = Math.max(1, Math.floor((samples.length - fftSize) / hopSize) + 1);
-  const binCount = fftSize / 2 + 1;
-  const magnitudes = new Float32Array(frameCount * binCount);
-  const win = makeWindow(fftSize, options.windowType);
-  const real = new Float32Array(fftSize);
-  const imag = new Float32Array(fftSize);
-  let maxDb = -Infinity;
-  let minDb = Infinity;
-
-  for (let frame = 0; frame < frameCount; frame++) {
-    real.fill(0);
-    imag.fill(0);
-    const start = frame * hopSize;
-    for (let i = 0; i < fftSize; i++) {
-      real[i] = (samples[start + i] || 0) * win[i];
-    }
-    fft(real, imag);
-    const offset = frame * binCount;
-    for (let bin = 0; bin < binCount; bin++) {
-      const mag = Math.hypot(real[bin], imag[bin]) / fftSize;
-      const db = 20 * Math.log10(Math.max(mag, 1e-12));
-      magnitudes[offset + bin] = db;
-      if (db > maxDb) maxDb = db;
-      if (db < minDb) minDb = db;
-    }
-    if (frame % 64 === 0) onProgress?.(frame / frameCount);
-  }
-
-  onProgress?.(1);
-  return {
-    magnitudes,
-    frameCount,
-    binCount,
-    hopSize,
-    fftSize,
-    sampleRate,
-    duration: samples.length / sampleRate,
-    maxDb,
-    minDb,
-    nyquist: sampleRate / 2
-  };
-}
-
-function analyzeChannels(source, options, onProgress) {
-  const channelSpecs = source.channels.map((samples, channelIndex) =>
-    computeSpectrogram(samples, source.sampleRate, options, (value) => {
-      onProgress?.((channelIndex + value) / source.channels.length);
-    })
-  );
-  const first = channelSpecs[0];
-  return {
-    channels: channelSpecs,
-    frameCount: first.frameCount,
-    binCount: first.binCount,
-    hopSize: first.hopSize,
-    fftSize: first.fftSize,
-    sampleRate: first.sampleRate,
-    duration: first.duration,
-    maxDb: Math.max(...channelSpecs.map((channel) => channel.maxDb)),
-    minDb: Math.min(...channelSpecs.map((channel) => channel.minDb)),
-    nyquist: first.nyquist
-  };
 }
 
 function paletteColor(name, t) {
@@ -338,6 +197,7 @@ function App() {
   const [progress, setProgress] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [playTime, setPlayTime] = useState(0);
+  const [sourceVersion, setSourceVersion] = useState(0);
   const [view, setView] = useState({ start: 0, end: 1 });
   const [settings, setSettings] = useState({
     fftSize: 2048,
@@ -366,26 +226,32 @@ function App() {
 
   useEffect(() => {
     const source = sourceRef.current;
-    if (!source || !audio) return;
-    let cancelled = false;
+    if (!source) return;
+    const worker = new Worker(new URL("./analysis.worker.js", import.meta.url), { type: "module" });
     setIsBusy(true);
     setProgress(0);
-    setTimeout(() => {
-      try {
-        const next = analyzeChannels(source, settings, (value) => {
-          if (!cancelled) setProgress(value);
-        });
-        if (!cancelled) setAudio(next);
-      } catch (err) {
-        if (!cancelled) setError(err?.message || "Could not analyze that audio file.");
-      } finally {
-        if (!cancelled) setIsBusy(false);
+    worker.onmessage = ({ data }) => {
+      if (data.type === "progress") {
+        setProgress(data.progress);
+      } else if (data.type === "result") {
+        setAudio(data.result);
+        setIsBusy(false);
+        worker.terminate();
+      } else if (data.type === "error") {
+        setError(data.message);
+        setIsBusy(false);
+        worker.terminate();
       }
-    }, 20);
-    return () => {
-      cancelled = true;
     };
-  }, [analysisKey]);
+    worker.onerror = () => {
+      setError("The analysis worker stopped unexpectedly.");
+      setIsBusy(false);
+    };
+    worker.postMessage({ source, options: settings });
+    return () => {
+      worker.terminate();
+    };
+  }, [analysisKey, sourceVersion]);
 
   useEffect(() => {
     renderSpectrogram(canvasRef.current, audio, view, settings);
@@ -414,6 +280,7 @@ function App() {
     setProgress(0);
     setFileName(file.name);
     setIsPlaying(false);
+    sourceRef.current = null;
     try {
       if (audioRef.current?.src) URL.revokeObjectURL(audioRef.current.src);
       const objectUrl = URL.createObjectURL(file);
@@ -424,15 +291,16 @@ function App() {
       await context.close();
       const channels = extractChannels(decoded);
       sourceRef.current = { channels, sampleRate: decoded.sampleRate };
-      const next = analyzeChannels(sourceRef.current, settings, (value) => setProgress(value));
-      setAudio(next);
+      setAudio(null);
+      setSourceVersion((value) => value + 1);
       setView({ start: 0, end: 1 });
       setPlayTime(0);
     } catch (err) {
+      sourceRef.current = null;
       setError(err?.message || "Could not decode that audio file.");
       setAudio(null);
     } finally {
-      setIsBusy(false);
+      if (!sourceRef.current) setIsBusy(false);
     }
   }
 
